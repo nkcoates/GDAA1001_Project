@@ -1,0 +1,275 @@
+---
+title: "Coates_Nicole_Project1"
+output: html_notebook
+---
+
+# Step 1. Import all required packages and libraries
+
+## Packages needed for this dataset
+
+tidyverse -- for the import of readr, dplyr, stringr, ggplot2, etc.
+
+jsonlite -- for dealing with JSON files
+
+sf -- for dealing with vector spatial data
+
+httr2 -- for building and sending web requests
+
+```{r setup}
+# install any packages you don't have yet (packages you already have are skipped)
+pkgs <- c("tidyverse", "jsonlite", "sf", "httr2")
+
+missing_pkgs <- setdiff(pkgs, rownames(installed.packages()))
+if (length(missing_pkgs) > 0) install.packages(missing_pkgs)
+
+library(tidyverse)       # readr, dplyr, stringr, ggplot2 and more
+library(jsonlite)        # JSON files
+library(sf)              # vector spatial data
+library(httr2)           # building and sending web requests
+```
+
+# Step 2. Data Extracting
+
+## Data information:
+
+The data we are going to look at is sourced from Mapping Application for Penguin Populations and Projected Dynamics (MAPPPD). They are an open access support tool curated by Oceanites, an NGO dedicated to counting penguins in Antarctica.
+
+Using their data we are going to track the size of colonies, the presence of nests and if there are eggs for each recorded site over time. Data is sourced from published papers, reports, and datasets.
+
+I chose this dataset because penguins are my favourite animal and I thought that this data might make for an interesting story into how penguin colonies have changed over time and when there are large or significant changes to said colonies, what can we make of those changes and can we find a cause for them? Since this dataset tracks multiple penguin species and their colonies I think that we can infer a lot about how the different species colonies are adapting to a changing polar environment.
+
+## Obtaining the data:
+
+There are several options for obtaining the dataset from MAPPPD. The full dataset is available as a downloadable CSV file, through Darwin Core, and through public APIs. For this notebook we are going to obtain the data through their public APIs.
+
+Since we are interested in looking at the individual observations of the colonies for each site we need the Observations API and the Sites API.
+
+### Using httr2 to read in the data:
+
+httr2 is a handy R package for working with APIs. The first step is to create a request for the data using the `request()` function. Request does not directly retrieve the data, it is only used to set us up for the actual retrieval using perform or `req_perform()`.
+
+Since we are interested in the entire dataset we do not need to modify our request. However, MAPPPD has the observations API set in a way that just calling the API directly only obtains the first 100 rows of the data. To retrieve the full dataset we need to loop through the request using while. This way we can use all 5487 observations and not just the first 100.
+
+By requesting the API we are essentially only looking at the first 100 observations. To get the rest of them we need to "turn the pages" of the pagination that is in place by the API. While does this by visiting the current URL and saves it as an R object. To get through the "pages" we use `penguin_obs_api <- parsed$next` to update the URL and retrieve the next page of the API. The while loop will do this until there are no more "pages" to turn. We use `all_pages <- list()` to store these pages in a list.
+
+Once the while loop we finished running, the next step is to create one big dataframe instead of individually storing them in the smaller 100 row dataframes. `bind_rows(all_pages)` is how we do this. `bind_rows()` is a dplyr functions and it works by looking at each of the smaller dataframes and matches each of the columns by name to stack them on top of each other.
+
+!! There are over 5487 rows in the observations API so retrieving the data may take a few minutes.
+
+```{r Retrieve data from first API}
+
+#Request penguin observation API from penguinmap.com
+penguin_obs_api <- "https://www.penguinmap.com/api/v1/observations/"
+all_pages <- list()
+
+while (!is.null(penguin_obs_api)) {
+  parsed <- request(penguin_obs_api) %>%
+    req_perform() %>%
+    resp_body_string() %>%
+    fromJSON()
+  
+  all_pages[[length(all_pages) + 1]] <- parsed$results
+  penguin_obs_api <- parsed$`next`
+}
+
+penguins_all <- bind_rows(all_pages)
+rm(all_pages, parsed, penguin_obs_api)
+```
+
+After getting the data from the observations API we need to retrieve the sites API so we have spatial data to work with.
+
+The sites API is not paginated and can be called directly through `req_perfom()` without needing to run it in a loop.
+
+!! This data is much smaller and should only take a few seconds to run.
+
+```{r retrieve the second API}
+#Request penguin site API from penguinmap.com
+sites_raw <- request("https://www.penguinmap.com/api/v1/sites/") %>%
+  req_perform() %>%
+  resp_body_string() %>%
+  fromJSON()
+```
+
+# Step 3: Join the Data into One Table
+
+After getting our data from the APIs we are left with two separate data frames. To get just one we are joining to use a join.
+
+##Clean sites_raw The first step in this process is to look at `sites_raw` and note any duplicate columns that exist. We want to keep all unique column names and make sure that any duplicates are dropped.
+
+## Join penguins_all and sites_clean
+
+While joining these dataframes we used a `left_join()` on the "site_id" column. "site_id" appears in both `penguins_all` and `sites_raw`. This allows `left_join()` to perform many to one matching on all observations and their matching site_ids. We used `left_join()` because `penguins_all` is the main dataframe and `sites_raw` is our secondary dataframe so, we want to protect the larger dataframe.
+
+```{r join data}
+#Keep unique site columns to avoid duplicates
+sites_clean <- sites_raw %>%
+  select(site_id, region, latitude, longitude, n_counts, first_season, last_season)
+
+#Join sites metadata onto all 5,487 observations by "site_id"
+penguins_joined <- penguins_all %>%
+  left_join(sites_clean, by = "site_id")
+
+```
+
+# Step 4: Data Cleaning!
+
+We have just combined all of our data into one dataframe `penguins_final`. However, we have yet to deal with any errors, missing values, data typing, etc.
+
+## Set column values
+
+Using the `mutate()` function we will explicitly define each of the column values as integer, numeric, logical, date, and factor.
+
+## Deal with Errors
+
+While looking at `penguins_all` you might have noticed that the column ccamlr_id has two different input formats. Some instances have values as a number with one decimal (e.g. 48.1), other instances have values with two decimals (e.g. 58.4.2).
+
+To fix this we are going to add a .0 to the instances with only one decimal. First, we need to convert ccamlr_id as character to prevent R from dropping trailing zeros if it read as an integer. Next, we need to run each value through a loop asking if the value as one decimal or two. If the value has two decimals it leaves it alone. If the value as one decimal it will add .0 to the end of the value. This keeps ccamlr_id consistent.
+
+## Deal with NAs
+
+Several of the columns contain NA values. We are not going to address the NAs present in date, day, or month. Since creating data for these columns may scew the actual collection dates we are going to ignore them (and drop them later).
+
+The remaining columns with NAs we are going to address. The first column is count. We deal with the NAs in count before piping into the `mutate()` function. By using `filter(!is.na(count))` we are telling the script to filter out the rows containing NA values in count. This also filters out the NAs in accuracy as the rows with NA in count also have NA in accuracy.
+
+The last two columns with NAs are categorical and to deal with this we are going to change the NA into "unknown". Our first step is to set the column values to as.character and then to use `replace_na()` so that our NAs become "unknown". Finally, we convert the data type back to factor.
+
+```{r clean data}
+penguins_final <- penguins_joined %>%
+  filter(!is.na(count)) %>%
+  
+  mutate(
+    #Integer and numeric columns
+    id = as.integer(id),
+    season = as.integer(season),
+    year = as.integer(year),
+    month = as.integer(month),
+    day = as.integer(day),
+    count = as.numeric(count),
+    accuracy = as.integer(accuracy), 
+    n_counts = as.integer(n_counts),
+    first_season = as.integer(first_season),
+    last_season = as.integer(last_season),
+    latitude = as.numeric(latitude),
+    longitude = as.numeric(longitude),
+    
+    #Boolean column
+    presence = as.logical(presence),
+    
+    #Date Column
+    date = as.Date(date),
+    
+    #Format ccamlr_id so two part codes become three part codes
+    ccamlr_id = as.character(ccamlr_id),
+    ccamlr_id = if_else(
+      str_count(ccamlr_id, "\\.") == 1,
+      paste0(ccamlr_id, ".0"),
+      ccamlr_id
+    ),
+    
+    #Handle NAs in vantage and region and convert to categorical
+    vantage = as.character(vantage),
+    vantage = replace_na(vantage, "unknown"),
+    vantage = as.factor(vantage),
+    
+    region = as.character(region),
+    region = replace_na(region, "unknown"),
+    region = as.factor(region),
+    
+    species_id = as.factor(species_id),
+    type = as.factor(type)
+  )
+
+glimpse(penguins_final)
+colSums(is.na(penguins_final))
+```
+
+## Dropping Columns
+
+Earlier it was mentioned that we are going to drop the day, month, and date columns due to high amounts of NAs that we cannot reasonably assign value to. We are also going to drop year, citekey, and mapppd_version. For this dataset year is redundant as the breeding season is stored as a year and citekey and mapppd_version are columns that we are not interested in for this analysis and contain data from APIs that we did not load.
+
+```{r drop irrelevant columns}
+penguins_final <- penguins_final %>%
+  select(-day, -month, -year, -date, -citekey, -mapppd_version)
+
+names(penguins_final)
+```
+
+# Step 5: Transform into a Spatial Dataset
+
+## Verify latitude and longitude values
+
+Now that our data is clean and ready to use, we are going to transform it into a spatial dataset. When we loaded the sites API we also loaded all the latitude and longitude values that were present in the data and we do not know if those values are accurate or not.
+
+We know that all of our data come from the southern hemisphere and that it comes from the area surrounding Antarctica. From this we can infer that latitude should not be positive (northern hemisphere) and that it should roughly fall into a range of -50 to -90. We can infer that latitude will be somewhere between +180 and -180.
+
+To check this we will see what the minimum and maximum values for both latitude and longitude are. We will also check for any missing coordinates.
+
+```{r Verify latitude and longitude columns are valid}
+
+# Check the min and max values of both latitude and longitude columns
+# Check if there are any NAs present
+penguins_final %>%
+  summarize(
+    min_lat = min(latitude, na.rm = TRUE),
+    max_lat = max(latitude, na.rm = TRUE),
+    min_lon = min(longitude, na.rm = TRUE),
+    max_lon = max(longitude, na.rm = TRUE),
+    missing_coords = sum(is.na(latitude) | is.na(longitude))
+  )
+```
+
+After running the above code we could assume that our data is sound given the above assumptions we made. However, we will be doubly sure our latitude and longitude values are good by directly checking for any coordinate errors such as, latitude and longitude being swapped during entry, null values, and impossible values.
+
+If `coord_errors` returns back with zero errors then we are coordinate values are valid. Otherwise, it would tell us how many of our coordinate values were invalid.
+
+All coordinate values in this data set are valid, so we will not be discussing how to fix potential errors or invalid entries.
+
+```{r Check for Coord errors}
+coord_errors <- penguins_final %>%
+  distinct(site_id, site_name, region, latitude, longitude) %>%
+  filter(
+    #Impossible values for both latitde and longitude
+    latitude < -90 | latitude > 90 |
+    longitude < -180 | longitude > 180 |
+      
+    #Swapped lat/lon or for Northern hemisphere errors
+    latitude >= 0 |
+    latitude > -50 |
+      
+    #Null Island (0,0) placeholder errors
+    (latitude == 0 & longitude == 0)
+  )
+
+print(coord_errors)
+```
+
+# Convert data to an sf object with correct CRS
+
+Our data has latitude and longitude documented in decimal degrees and the data covers quite a large area so, we will be using WGS84 (EPSG: 4326) as our coordinate reference system.
+
+We are going to use the simple features (sf) package to convert `penguins_final` into a spatial object `penguins_sf`.
+
+`st_as_sf` takes our data and adds a point geometry feature that allows our data to be read onto a map. We tell the function which columns to look for to set our longitude and latitude values, as well as our coordinate frame of reference using global standard code. We are also keeping our original longitude and latitude columns in the table, along with our new point geometry column.
+
+```{r Convert data to an sf object with correct CRS}
+penguins_sf <- penguins_final %>%
+  
+  st_as_sf(
+    coords = c("longitude", "latitude"),
+    crs = 4326, 
+    remove = FALSE
+  )
+
+print(penguins_sf)
+st_crs(penguins_sf)
+```
+
+# Step 6: The data is now ready to be used for further spatial analysis!
+
+------------------------------------------------------------------------
+
+# Disclaimer:
+
+## Use of Generative AI
+
+erative AI*I used Google's built in Gemini tool to help write the httr2 request of Step 2 in the notebook, the formatting of the ccamlr_id column, and for helping with understanding how to look for errors in longitude and latitude values. All code was then tested, rows were counted and verified against the portal's website, and I rewrote all explanations in my own words.*
